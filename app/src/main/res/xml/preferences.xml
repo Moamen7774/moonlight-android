@@ -130,6 +130,33 @@
     <PreferenceCategory android:title="@string/category_input_settings"
         android:key="category_input_settings">
         <CheckBoxPreference
+            android:key="checkbox_tv_remote_mode"
+            android:title="@string/title_checkbox_tv_remote_mode"
+            android:summary="@string/summary_checkbox_tv_remote_mode"
+            android:defaultValue="true" />
+        <ListPreference
+            android:key="list_tv_remote_ok_action"
+            android:dependency="checkbox_tv_remote_mode"
+            android:title="@string/title_tv_remote_ok_action"
+            android:summary="@string/summary_tv_remote_ok_action"
+            android:entries="@array/tv_remote_ok_action_names"
+            android:entryValues="@array/tv_remote_ok_action_values"
+            android:defaultValue="enter" />
+        <ListPreference
+            android:key="list_tv_remote_menu_action"
+            android:dependency="checkbox_tv_remote_mode"
+            android:title="@string/title_tv_remote_menu_action"
+            android:summary="@string/summary_tv_remote_menu_action"
+            android:entries="@array/tv_remote_menu_action_names"
+            android:entryValues="@array/tv_remote_menu_action_values"
+            android:defaultValue="context_menu" />
+        <CheckBoxPreference
+            android:key="checkbox_tv_remote_host_volume"
+            android:dependency="checkbox_tv_remote_mode"
+            android:title="@string/title_checkbox_tv_remote_host_volume"
+            android:summary="@string/summary_checkbox_tv_remote_host_volume"
+            android:defaultValue="false" />
+        <CheckBoxPreference
             android:key="checkbox_touchscreen_trackpad"
             android:title="@string/title_checkbox_touchscreen_trackpad"
             android:summary="@string/summary_checkbox_touchscreen_trackpad"

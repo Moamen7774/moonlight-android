@@ -56,6 +56,26 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
     public static final int VK_BACK_QUOTE = 192;
     public static final int VK_QUOTE = 222;
     public static final int VK_PAUSE = 19;
+    public static final int VK_RETURN = 0x0D;
+    public static final int VK_LWIN = 0x5B;
+    public static final int VK_APPS = 0x5D;
+    public static final int VK_F4 = 0x73;
+    public static final int VK_F5 = 0x74;
+    public static final int VK_F11 = 0x7A;
+    public static final int VK_LMENU = 0xA4;
+    public static final int VK_BROWSER_SEARCH = 0xAA;
+    public static final int VK_VOLUME_MUTE = 0xAD;
+    public static final int VK_VOLUME_DOWN = 0xAE;
+    public static final int VK_VOLUME_UP = 0xAF;
+    public static final int VK_MEDIA_NEXT_TRACK = 0xB0;
+    public static final int VK_MEDIA_PREV_TRACK = 0xB1;
+    public static final int VK_MEDIA_STOP = 0xB2;
+    public static final int VK_MEDIA_PLAY_PAUSE = 0xB3;
+    public static final int VK_LAUNCH_MEDIA_SELECT = 0xB5;
+
+    public static short toKeyMap(int vkCode) {
+        return (short) ((KEY_PREFIX << 8) | (vkCode & 0xFF));
+    }
 
     private static class KeyboardMapping {
         private final InputDevice device;
@@ -85,7 +105,7 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
         }
 
         public int getQwertyKeyCodeForDeviceKeyCode(int deviceKeyCode) {
-            if (deviceKeyCode > KeyEvent.getMaxKeyCode()) {
+            if (deviceKeyCode < 0 || deviceKeyCode >= deviceKeyCodeToQwertyKeyCode.length) {
                 return KeyEvent.KEYCODE_UNKNOWN;
             }
 
@@ -362,6 +382,36 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
 
             case KeyEvent.KEYCODE_SCREENSHOT:
                 translated = 0x2C;
+                break;
+
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                translated = VK_RETURN;
+                break;
+
+            case KeyEvent.KEYCODE_FULLSCREEN:
+                translated = VK_F11;
+                break;
+
+            case KeyEvent.KEYCODE_REFRESH:
+                translated = VK_F5;
+                break;
+
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                translated = VK_MEDIA_PLAY_PAUSE;
+                break;
+
+            case KeyEvent.KEYCODE_MEDIA_STOP:
+                translated = VK_MEDIA_STOP;
+                break;
+
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                translated = VK_MEDIA_NEXT_TRACK;
+                break;
+
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                translated = VK_MEDIA_PREV_TRACK;
                 break;
 
             default:

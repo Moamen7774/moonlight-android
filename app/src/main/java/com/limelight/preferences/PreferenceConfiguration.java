@@ -23,6 +23,19 @@ public class PreferenceConfiguration {
         LEFT
     }
 
+    public enum RemoteOkAction {
+        ENTER,
+        LEFT_CLICK,
+        BOTH
+    }
+
+    public enum RemoteMenuAction {
+        CONTEXT_MENU,
+        RIGHT_CLICK,
+        FULLSCREEN,
+        SPACE
+    }
+
     private static final String LEGACY_RES_FPS_PREF_STRING = "list_resolution_fps";
     private static final String LEGACY_ENABLE_51_SURROUND_PREF_STRING = "checkbox_51_surround";
 
@@ -68,6 +81,10 @@ public class PreferenceConfiguration {
     private static final String GAMEPAD_TOUCHPAD_AS_MOUSE_PREF_STRING = "checkbox_gamepad_touchpad_as_mouse";
     private static final String GAMEPAD_MOTION_SENSORS_PREF_STRING = "checkbox_gamepad_motion_sensors";
     private static final String GAMEPAD_MOTION_FALLBACK_PREF_STRING = "checkbox_gamepad_motion_fallback";
+    private static final String TV_REMOTE_MODE_PREF_STRING = "checkbox_tv_remote_mode";
+    private static final String TV_REMOTE_OK_ACTION_PREF_STRING = "list_tv_remote_ok_action";
+    private static final String TV_REMOTE_MENU_ACTION_PREF_STRING = "list_tv_remote_menu_action";
+    private static final String TV_REMOTE_HOST_VOLUME_PREF_STRING = "checkbox_tv_remote_host_volume";
 
     static final String DEFAULT_RESOLUTION = "1280x720";
     static final String DEFAULT_FPS = "60";
@@ -108,6 +125,10 @@ public class PreferenceConfiguration {
     private static final boolean DEFAULT_GAMEPAD_TOUCHPAD_AS_MOUSE = false;
     private static final boolean DEFAULT_GAMEPAD_MOTION_SENSORS = true;
     private static final boolean DEFAULT_GAMEPAD_MOTION_FALLBACK = false;
+    private static final boolean DEFAULT_TV_REMOTE_MODE = true;
+    private static final String DEFAULT_TV_REMOTE_OK_ACTION = "enter";
+    private static final String DEFAULT_TV_REMOTE_MENU_ACTION = "context_menu";
+    private static final boolean DEFAULT_TV_REMOTE_HOST_VOLUME = false;
 
     public static final int FRAME_PACING_MIN_LATENCY = 0;
     public static final int FRAME_PACING_BALANCED = 1;
@@ -155,6 +176,10 @@ public class PreferenceConfiguration {
     public boolean gamepadMotionSensors;
     public boolean gamepadTouchpadAsMouse;
     public boolean gamepadMotionSensorsFallbackToDevice;
+    public boolean tvRemoteMode;
+    public RemoteOkAction tvRemoteOkAction;
+    public RemoteMenuAction tvRemoteMenuAction;
+    public boolean tvRemoteHostVolume;
 
     public static boolean isNativeResolution(int width, int height) {
         // It's not a native resolution if it matches an existing resolution option
@@ -414,6 +439,39 @@ public class PreferenceConfiguration {
         }
     }
 
+    private static RemoteOkAction getRemoteOkActionValue(Context context) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+
+        String str = prefs.getString(TV_REMOTE_OK_ACTION_PREF_STRING, DEFAULT_TV_REMOTE_OK_ACTION);
+        if (str.equals("left_click")) {
+            return RemoteOkAction.LEFT_CLICK;
+        }
+        else if (str.equals("both")) {
+            return RemoteOkAction.BOTH;
+        }
+        else {
+            return RemoteOkAction.ENTER;
+        }
+    }
+
+    private static RemoteMenuAction getRemoteMenuActionValue(Context context) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+
+        String str = prefs.getString(TV_REMOTE_MENU_ACTION_PREF_STRING, DEFAULT_TV_REMOTE_MENU_ACTION);
+        if (str.equals("right_click")) {
+            return RemoteMenuAction.RIGHT_CLICK;
+        }
+        else if (str.equals("fullscreen")) {
+            return RemoteMenuAction.FULLSCREEN;
+        }
+        else if (str.equals("space")) {
+            return RemoteMenuAction.SPACE;
+        }
+        else {
+            return RemoteMenuAction.CONTEXT_MENU;
+        }
+    }
+
     public static void resetStreamingSettings(Context context) {
         // We consider resolution, FPS, bitrate, HDR, and video format as "streaming settings" here
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
@@ -601,6 +659,10 @@ public class PreferenceConfiguration {
         config.gamepadTouchpadAsMouse = prefs.getBoolean(GAMEPAD_TOUCHPAD_AS_MOUSE_PREF_STRING, DEFAULT_GAMEPAD_TOUCHPAD_AS_MOUSE);
         config.gamepadMotionSensors = prefs.getBoolean(GAMEPAD_MOTION_SENSORS_PREF_STRING, DEFAULT_GAMEPAD_MOTION_SENSORS);
         config.gamepadMotionSensorsFallbackToDevice = prefs.getBoolean(GAMEPAD_MOTION_FALLBACK_PREF_STRING, DEFAULT_GAMEPAD_MOTION_FALLBACK);
+        config.tvRemoteMode = prefs.getBoolean(TV_REMOTE_MODE_PREF_STRING, DEFAULT_TV_REMOTE_MODE);
+        config.tvRemoteOkAction = getRemoteOkActionValue(context);
+        config.tvRemoteMenuAction = getRemoteMenuActionValue(context);
+        config.tvRemoteHostVolume = prefs.getBoolean(TV_REMOTE_HOST_VOLUME_PREF_STRING, DEFAULT_TV_REMOTE_HOST_VOLUME);
 
         return config;
     }

@@ -2,9 +2,11 @@ package com.limelight.ui;
 
 import android.annotation.TargetApi;
 import android.content.Context;
+import android.os.Build;
 import android.util.AttributeSet;
 import android.view.KeyEvent;
 import android.view.SurfaceView;
+import android.view.WindowInsets;
 
 public class StreamView extends SurfaceView {
     private double desiredAspectRatio;
@@ -58,8 +60,42 @@ public class StreamView extends SurfaceView {
         setMeasuredDimension(measuredWidth, measuredHeight);
     }
 
+    private boolean isSoftKeyboardVisible() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsets insets = getRootWindowInsets();
+            return insets != null && insets.isVisible(WindowInsets.Type.ime());
+        }
+        else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            WindowInsets insets = getRootWindowInsets();
+            return insets != null && insets.getSystemWindowInsetBottom() > getHeight() / 4;
+        }
+        return false;
+    }
+
+    private boolean isImeNavigationKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_BACK:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     @Override
     public boolean onKeyPreIme(int keyCode, KeyEvent event) {
+        // Yield navigation and back keys to the Android TV on-screen keyboard when it is visible
+        if (isSoftKeyboardVisible() &&
+                (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) == 0 &&
+                isImeNavigationKey(keyCode)) {
+            return super.onKeyPreIme(keyCode, event);
+        }
+
         // This callbacks allows us to override dumb IME behavior like when
         // Samsung's default keyboard consumes Shift+Space.
         if (inputCallbacks != null) {

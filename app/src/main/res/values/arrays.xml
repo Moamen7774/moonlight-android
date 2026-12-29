@@ -137,4 +137,28 @@
         <item>right</item>
         <item>left</item>
     </string-array>
+
+    <string-array name="tv_remote_ok_action_names">
+        <item>@string/tv_remote_ok_enter</item>
+        <item>@string/tv_remote_ok_left_click</item>
+        <item>@string/tv_remote_ok_both</item>
+    </string-array>
+    <string-array name="tv_remote_ok_action_values" translatable="false">
+        <item>enter</item>
+        <item>left_click</item>
+        <item>both</item>
+    </string-array>
+
+    <string-array name="tv_remote_menu_action_names">
+        <item>@string/tv_remote_menu_context</item>
+        <item>@string/tv_remote_menu_right_click</item>
+        <item>@string/tv_remote_menu_fullscreen</item>
+        <item>@string/tv_remote_menu_space</item>
+    </string-array>
+    <string-array name="tv_remote_menu_action_values" translatable="false">
+        <item>context_menu</item>
+        <item>right_click</item>
+        <item>fullscreen</item>
+        <item>space</item>
+    </string-array>
 </resources>

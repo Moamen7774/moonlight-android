@@ -40,11 +40,13 @@ import com.limelight.utils.UiHelper;
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
 import android.app.PictureInPictureUiState;
 import android.app.Service;
 import android.content.ComponentName;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
@@ -61,7 +63,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Rational;
+import android.util.SparseArray;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -86,6 +90,8 @@ import java.lang.reflect.Method;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 
@@ -109,6 +115,74 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private static final int STYLUS_UP_DEAD_ZONE_RADIUS = 50;
 
     private static final int THREE_FINGER_TAP_THRESHOLD = 300;
+    private static final long REMOTE_BACK_LONG_PRESS_DELAY_MS = 550;
+    private static final long REMOTE_TAP_DURATION_MS = 30;
+
+    private static final class RemoteInputBinding {
+        final short primaryKeyMap;
+        final short secondaryKeyMap;
+        final byte mouseButton;
+        final byte modifier;
+        final byte flags;
+        final boolean trackDynamicModifiers;
+
+        RemoteInputBinding(short primaryKeyMap, short secondaryKeyMap, byte mouseButton,
+                           byte modifier, byte flags, boolean trackDynamicModifiers) {
+            this.primaryKeyMap = primaryKeyMap;
+            this.secondaryKeyMap = secondaryKeyMap;
+            this.mouseButton = mouseButton;
+            this.modifier = modifier;
+            this.flags = flags;
+            this.trackDynamicModifiers = trackDynamicModifiers;
+        }
+
+        static RemoteInputBinding key(int vkCode) {
+            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(vkCode), (short) 0, (byte) 0,
+                    (byte) 0, (byte) 0, false);
+        }
+
+        static RemoteInputBinding translatedKey(short keyMap, byte modifier, byte flags) {
+            return new RemoteInputBinding(keyMap, (short) 0, (byte) 0, modifier, flags, true);
+        }
+
+        static RemoteInputBinding dualKey(int primaryVk, int secondaryVk) {
+            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(primaryVk),
+                    KeyboardTranslator.toKeyMap(secondaryVk), (byte) 0, (byte) 0, (byte) 0, false);
+        }
+
+        static RemoteInputBinding mouse(byte mouseButton) {
+            return new RemoteInputBinding((short) 0, (short) 0, mouseButton, (byte) 0, (byte) 0, false);
+        }
+
+        static RemoteInputBinding keyAndMouse(int vkCode, byte mouseButton) {
+            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(vkCode), (short) 0, mouseButton,
+                    (byte) 0, (byte) 0, false);
+        }
+    }
+
+    private static final class PendingRemoteRelease {
+        final Runnable releaseAction;
+        final Runnable scheduledRunnable;
+        boolean executed;
+
+        PendingRemoteRelease(Runnable releaseAction, List<PendingRemoteRelease> owner) {
+            this.releaseAction = releaseAction;
+            this.scheduledRunnable = new Runnable() {
+                @Override
+                public void run() {
+                    execute();
+                    owner.remove(PendingRemoteRelease.this);
+                }
+            };
+        }
+
+        void execute() {
+            if (!executed) {
+                executed = true;
+                releaseAction.run();
+            }
+        }
+    }
 
     private ControllerHandler controllerHandler;
     private KeyboardTranslator keyboardTranslator;
@@ -130,6 +204,30 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private String appName;
     private NvApp app;
     private float desiredRefreshRate;
+
+    private String streamHost;
+    private int streamPort;
+    private int streamHttpsPort;
+    private String streamUniqueId;
+    private byte[] streamServerCert;
+    private boolean streamPreferHttps;
+
+    private final Handler remoteHandler = new Handler(Looper.getMainLooper());
+    private final SparseArray<RemoteInputBinding> activeRemoteInputs = new SparseArray<>();
+    private final List<PendingRemoteRelease> pendingRemoteReleases = new ArrayList<>();
+    private boolean remoteBackDown = false;
+    private boolean remoteBackLongPressTriggered = false;
+    private boolean ignoreCurrentBackHoldInMenu = false;
+    private AlertDialog remoteExitMenuDialog = null;
+    private final Runnable remoteBackLongPressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (remoteBackDown && !remoteBackLongPressTriggered && connected && !isFinishing() && !isDestroyed()) {
+                remoteBackLongPressTriggered = true;
+                showRemoteExitMenu();
+            }
+        }
+    };
 
     private InputCaptureProvider inputCaptureProvider;
     private int modifierFlags = 0;
@@ -320,6 +418,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         boolean appSupportsHdr = Game.this.getIntent().getBooleanExtra(EXTRA_APP_HDR, false);
         byte[] derCertData = Game.this.getIntent().getByteArrayExtra(EXTRA_SERVER_CERT);
         boolean preferHttps = Game.this.getIntent().getBooleanExtra(EXTRA_PREFER_HTTPS, false);
+
+        streamHost = host;
+        streamPort = port;
+        streamHttpsPort = httpsPort;
+        streamUniqueId = uniqueId;
+        streamServerCert = derCertData;
+        streamPreferHttps = preferHttps;
 
         app = new NvApp(appName != null ? appName : "app", appId, appSupportsHdr);
 
@@ -769,6 +874,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // lifted while focus was not on us. Clear the modifier state.
         this.modifierFlags = 0;
 
+        if (!hasFocus) {
+            releaseAllRemoteInputs();
+        }
+        else if (streamView != null && !streamView.hasFocus()) {
+            streamView.requestFocus();
+        }
+
         // With Android native pointer capture, capture is lost when focus is lost,
         // so it must be requested again when focus is regained.
         inputCaptureProvider.onWindowFocusChanged(hasFocus);
@@ -1063,6 +1175,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     protected void onDestroy() {
         super.onDestroy();
 
+        releaseAllRemoteInputs();
+        dismissRemoteExitMenu();
+
         if (controllerHandler != null) {
             controllerHandler.destroy();
         }
@@ -1090,6 +1205,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onPause() {
         if (isFinishing()) {
+            releaseAllRemoteInputs();
+            dismissRemoteExitMenu();
+
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
                 controllerHandler.stop();
@@ -1105,6 +1223,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onStop() {
         super.onStop();
+
+        releaseAllRemoteInputs();
+        dismissRemoteExitMenu();
 
         SpinnerDialog.closeDialogs(this);
         Dialog.closeDialogs();
@@ -1347,6 +1468,727 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (handleKeyDown(event)) {
+                return true;
+            }
+        }
+        else if (event.getAction() == KeyEvent.ACTION_UP) {
+            if (handleKeyUp(event)) {
+                return true;
+            }
+        }
+        else if (event.getAction() == KeyEvent.ACTION_MULTIPLE) {
+            if (handleKeyMultiple(event)) {
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    private boolean isSystemPowerKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_POWER:
+            case KeyEvent.KEYCODE_TV_POWER:
+            case KeyEvent.KEYCODE_AVR_POWER:
+            case KeyEvent.KEYCODE_STB_POWER:
+            case KeyEvent.KEYCODE_SLEEP:
+            case KeyEvent.KEYCODE_WAKEUP:
+            case KeyEvent.KEYCODE_PAIRING:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private boolean isLocalVolumeKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                keyCode == KeyEvent.KEYCODE_VOLUME_MUTE ||
+                keyCode == KeyEvent.KEYCODE_MUTE;
+    }
+
+    private boolean isRemoteBackEvent(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        int scanCode = event.getScanCode();
+        return keyCode == KeyEvent.KEYCODE_BACK ||
+                (keyCode == KeyEvent.KEYCODE_UNKNOWN && (scanCode == 1 || scanCode == 158));
+    }
+
+    private boolean shouldUseTvRemoteMode(KeyEvent event) {
+        if (prefConfig == null || !prefConfig.tvRemoteMode) {
+            return false;
+        }
+        int keyCode = event.getKeyCode();
+        if (isLocalVolumeKey(keyCode)) {
+            return true;
+        }
+        return !ControllerHandler.hasJoystickAxes(event.getDevice());
+    }
+
+    private int getRemoteEventBindingKey(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        if (keyCode != KeyEvent.KEYCODE_UNKNOWN) {
+            return keyCode;
+        }
+        return 0x10000 | (event.getScanCode() & 0xFFFF);
+    }
+
+    private RemoteInputBinding getOkActionBinding() {
+        switch (prefConfig.tvRemoteOkAction) {
+            case LEFT_CLICK:
+                return RemoteInputBinding.mouse(MouseButtonPacket.BUTTON_LEFT);
+            case BOTH:
+                return RemoteInputBinding.keyAndMouse(KeyboardTranslator.VK_RETURN, MouseButtonPacket.BUTTON_LEFT);
+            case ENTER:
+            default:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_RETURN);
+        }
+    }
+
+    private RemoteInputBinding getMenuActionBinding() {
+        switch (prefConfig.tvRemoteMenuAction) {
+            case RIGHT_CLICK:
+                return RemoteInputBinding.mouse(MouseButtonPacket.BUTTON_RIGHT);
+            case FULLSCREEN:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+            case SPACE:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
+            case CONTEXT_MENU:
+            default:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_APPS);
+        }
+    }
+
+    @SuppressLint("InlinedApi")
+    private RemoteInputBinding resolveRemoteBinding(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        switch (keyCode) {
+            // D-Pad navigation
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_UP:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_UP);
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_DOWN:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_DOWN);
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_LEFT:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_LEFT);
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_RIGHT:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_RIGHT);
+            case KeyEvent.KEYCODE_DPAD_UP_LEFT:
+                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_UP, KeyboardTranslator.VK_LEFT);
+            case KeyEvent.KEYCODE_DPAD_UP_RIGHT:
+                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_UP, KeyboardTranslator.VK_RIGHT);
+            case KeyEvent.KEYCODE_DPAD_DOWN_LEFT:
+                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_DOWN, KeyboardTranslator.VK_LEFT);
+            case KeyEvent.KEYCODE_DPAD_DOWN_RIGHT:
+                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_DOWN, KeyboardTranslator.VK_RIGHT);
+
+            // Center OK / Enter
+            case KeyEvent.KEYCODE_DPAD_CENTER:
+            case KeyEvent.KEYCODE_ENTER:
+            case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                return getOkActionBinding();
+
+            // Volume
+            case KeyEvent.KEYCODE_VOLUME_UP:
+                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_UP) : null;
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_DOWN) : null;
+            case KeyEvent.KEYCODE_VOLUME_MUTE:
+            case KeyEvent.KEYCODE_MUTE:
+                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_MUTE) : null;
+
+            // Home (when delivered to activity)
+            case KeyEvent.KEYCODE_HOME:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_LWIN);
+
+            // Menu / Options / Apps
+            case KeyEvent.KEYCODE_MENU:
+            case KeyEvent.KEYCODE_ALL_APPS:
+            case KeyEvent.KEYCODE_APP_SWITCH:
+            case KeyEvent.KEYCODE_RECENT_APPS:
+            case KeyEvent.KEYCODE_GUIDE:
+            case KeyEvent.KEYCODE_INFO:
+            case KeyEvent.KEYCODE_BOOKMARK:
+            case KeyEvent.KEYCODE_SETTINGS:
+            case KeyEvent.KEYCODE_TV:
+            case KeyEvent.KEYCODE_TV_INPUT:
+            case KeyEvent.KEYCODE_TV_CONTENTS_MENU:
+            case KeyEvent.KEYCODE_TV_MEDIA_CONTEXT_MENU:
+            case KeyEvent.KEYCODE_MEDIA_TOP_MENU:
+                return getMenuActionBinding();
+
+            // Media & TV playback keys
+            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+            case KeyEvent.KEYCODE_HEADSETHOOK:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
+            case KeyEvent.KEYCODE_MEDIA_STOP:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_MEDIA_STOP);
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_MEDIA_NEXT_TRACK);
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_MEDIA_PREV_TRACK);
+            case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
+            case KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD:
+            case KeyEvent.KEYCODE_MEDIA_STEP_FORWARD:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_RIGHT);
+            case KeyEvent.KEYCODE_MEDIA_REWIND:
+            case KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD:
+            case KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_LEFT);
+            case KeyEvent.KEYCODE_CHANNEL_UP:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_PAGE_UP);
+            case KeyEvent.KEYCODE_CHANNEL_DOWN:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_PAGE_DOWN);
+            case KeyEvent.KEYCODE_CAPTIONS:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_A + ('C' - 'A'));
+            case KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_LAUNCH_MEDIA_SELECT);
+            case KeyEvent.KEYCODE_FULLSCREEN:
+            case KeyEvent.KEYCODE_TV_ZOOM_MODE:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+            case KeyEvent.KEYCODE_SEARCH:
+            case KeyEvent.KEYCODE_ASSIST:
+            case KeyEvent.KEYCODE_VOICE_ASSIST:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_BROWSER_SEARCH);
+
+            // Dedicated app shortcut and partner buttons (Netflix, Prime Video, etc.)
+            case KeyEvent.KEYCODE_VIDEO_APP_1:
+            case KeyEvent.KEYCODE_FEATURED_APP_1:
+            case KeyEvent.KEYCODE_DEMO_APP_1:
+            case KeyEvent.KEYCODE_PROG_RED:
+            case KeyEvent.KEYCODE_MACRO_1:
+            case KeyEvent.KEYCODE_BUTTON_1:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
+            case KeyEvent.KEYCODE_VIDEO_APP_2:
+            case KeyEvent.KEYCODE_FEATURED_APP_2:
+            case KeyEvent.KEYCODE_DEMO_APP_2:
+            case KeyEvent.KEYCODE_PROG_GREEN:
+            case KeyEvent.KEYCODE_MACRO_2:
+            case KeyEvent.KEYCODE_BUTTON_2:
+                return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+            case KeyEvent.KEYCODE_VIDEO_APP_3:
+            case KeyEvent.KEYCODE_FEATURED_APP_3:
+            case KeyEvent.KEYCODE_DEMO_APP_3:
+            case KeyEvent.KEYCODE_PROG_YELLOW:
+            case KeyEvent.KEYCODE_MACRO_3:
+            case KeyEvent.KEYCODE_BUTTON_3:
+                return RemoteInputBinding.mouse(MouseButtonPacket.BUTTON_RIGHT);
+            case KeyEvent.KEYCODE_VIDEO_APP_4:
+            case KeyEvent.KEYCODE_VIDEO_APP_5:
+            case KeyEvent.KEYCODE_VIDEO_APP_6:
+            case KeyEvent.KEYCODE_VIDEO_APP_7:
+            case KeyEvent.KEYCODE_VIDEO_APP_8:
+            case KeyEvent.KEYCODE_FEATURED_APP_4:
+            case KeyEvent.KEYCODE_DEMO_APP_4:
+            case KeyEvent.KEYCODE_PROG_BLUE:
+            case KeyEvent.KEYCODE_MACRO_4:
+            case KeyEvent.KEYCODE_BUTTON_4:
+            case KeyEvent.KEYCODE_BUTTON_5:
+            case KeyEvent.KEYCODE_BUTTON_6:
+            case KeyEvent.KEYCODE_BUTTON_7:
+            case KeyEvent.KEYCODE_BUTTON_8:
+            case KeyEvent.KEYCODE_BUTTON_9:
+            case KeyEvent.KEYCODE_BUTTON_10:
+            case KeyEvent.KEYCODE_BUTTON_11:
+            case KeyEvent.KEYCODE_BUTTON_12:
+            case KeyEvent.KEYCODE_BUTTON_13:
+            case KeyEvent.KEYCODE_BUTTON_14:
+            case KeyEvent.KEYCODE_BUTTON_15:
+            case KeyEvent.KEYCODE_BUTTON_16:
+                return getMenuActionBinding();
+
+            // Raw Linux scancode fallback for unmapped vendor remotes
+            case KeyEvent.KEYCODE_UNKNOWN:
+                switch (event.getScanCode()) {
+                    case 103:
+                        return RemoteInputBinding.key(KeyboardTranslator.VK_UP);
+                    case 108:
+                        return RemoteInputBinding.key(KeyboardTranslator.VK_DOWN);
+                    case 105:
+                        return RemoteInputBinding.key(KeyboardTranslator.VK_LEFT);
+                    case 106:
+                        return RemoteInputBinding.key(KeyboardTranslator.VK_RIGHT);
+                    case 28:
+                    case 96:
+                    case 352:
+                    case 353:
+                        return getOkActionBinding();
+                    case 139:
+                    case 127:
+                    case 357:
+                    case 358:
+                    case 362:
+                    case 365:
+                    case 377:
+                        return getMenuActionBinding();
+                    case 115:
+                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_UP) : null;
+                    case 114:
+                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_DOWN) : null;
+                    case 113:
+                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_MUTE) : null;
+                    case 164:
+                    case 200:
+                    case 207:
+                    case 119:
+                        return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
+                    case 372:
+                    case 370:
+                        return RemoteInputBinding.key(KeyboardTranslator.VK_A + ('C' - 'A'));
+                    case 373:
+                    case 375:
+                        return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+                    default:
+                        return null;
+                }
+
+            default:
+                return null;
+        }
+    }
+
+    private void sendRemoteBindingDown(RemoteInputBinding binding) {
+        if (conn == null) {
+            return;
+        }
+        if (binding.primaryKeyMap != 0) {
+            conn.sendKeyboardInput(binding.primaryKeyMap, KeyboardPacket.KEY_DOWN, binding.modifier, binding.flags);
+        }
+        if (binding.secondaryKeyMap != 0) {
+            conn.sendKeyboardInput(binding.secondaryKeyMap, KeyboardPacket.KEY_DOWN, binding.modifier, binding.flags);
+        }
+        if (binding.mouseButton != 0) {
+            conn.sendMouseButtonDown(binding.mouseButton);
+        }
+    }
+
+    private void sendRemoteBindingUp(RemoteInputBinding binding, byte modifier) {
+        if (conn == null) {
+            return;
+        }
+        if (binding.mouseButton != 0) {
+            conn.sendMouseButtonUp(binding.mouseButton);
+        }
+        if (binding.secondaryKeyMap != 0) {
+            conn.sendKeyboardInput(binding.secondaryKeyMap, KeyboardPacket.KEY_UP, modifier, binding.flags);
+        }
+        if (binding.primaryKeyMap != 0) {
+            conn.sendKeyboardInput(binding.primaryKeyMap, KeyboardPacket.KEY_UP, modifier, binding.flags);
+        }
+    }
+
+    private void scheduleRemoteRelease(Runnable releaseAction) {
+        PendingRemoteRelease pending = new PendingRemoteRelease(releaseAction, pendingRemoteReleases);
+        pendingRemoteReleases.add(pending);
+        remoteHandler.postDelayed(pending.scheduledRunnable, REMOTE_TAP_DURATION_MS);
+    }
+
+    private void sendRemoteKeyTap(int vkCode) {
+        if (conn == null) {
+            return;
+        }
+        final short keyMap = KeyboardTranslator.toKeyMap(vkCode);
+        conn.sendKeyboardInput(keyMap, KeyboardPacket.KEY_DOWN, (byte) 0, (byte) 0);
+        scheduleRemoteRelease(new Runnable() {
+            @Override
+            public void run() {
+                if (conn != null) {
+                    conn.sendKeyboardInput(keyMap, KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
+                }
+            }
+        });
+    }
+
+    private void sendRemoteMouseClick(final byte mouseButton) {
+        if (conn == null) {
+            return;
+        }
+        conn.sendMouseButtonDown(mouseButton);
+        scheduleRemoteRelease(new Runnable() {
+            @Override
+            public void run() {
+                if (conn != null) {
+                    conn.sendMouseButtonUp(mouseButton);
+                }
+            }
+        });
+    }
+
+    private void sendRemoteAltF4() {
+        if (conn == null) {
+            return;
+        }
+        final short altKeyMap = KeyboardTranslator.toKeyMap(KeyboardTranslator.VK_LMENU);
+        final short f4KeyMap = KeyboardTranslator.toKeyMap(KeyboardTranslator.VK_F4);
+        conn.sendKeyboardInput(altKeyMap, KeyboardPacket.KEY_DOWN, KeyboardPacket.MODIFIER_ALT, (byte) 0);
+        conn.sendKeyboardInput(f4KeyMap, KeyboardPacket.KEY_DOWN, KeyboardPacket.MODIFIER_ALT, (byte) 0);
+        scheduleRemoteRelease(new Runnable() {
+            @Override
+            public void run() {
+                if (conn != null) {
+                    conn.sendKeyboardInput(f4KeyMap, KeyboardPacket.KEY_UP, KeyboardPacket.MODIFIER_ALT, (byte) 0);
+                    conn.sendKeyboardInput(altKeyMap, KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
+                }
+            }
+        });
+    }
+
+    private void releaseAllRemoteInputs() {
+        remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
+        remoteBackDown = false;
+        remoteBackLongPressTriggered = false;
+
+        for (int i = 0; i < activeRemoteInputs.size(); i++) {
+            RemoteInputBinding binding = activeRemoteInputs.valueAt(i);
+            sendRemoteBindingUp(binding, binding.modifier);
+        }
+        activeRemoteInputs.clear();
+
+        if (!pendingRemoteReleases.isEmpty()) {
+            List<PendingRemoteRelease> copy = new ArrayList<>(pendingRemoteReleases);
+            pendingRemoteReleases.clear();
+            for (PendingRemoteRelease pending : copy) {
+                remoteHandler.removeCallbacks(pending.scheduledRunnable);
+                pending.execute();
+            }
+        }
+    }
+
+    private void dismissRemoteExitMenu() {
+        if (remoteExitMenuDialog != null) {
+            AlertDialog dialog = remoteExitMenuDialog;
+            remoteExitMenuDialog = null;
+            if (dialog.isShowing()) {
+                dialog.dismiss();
+            }
+        }
+    }
+
+    private boolean handleRemoteBackDown(KeyEvent event) {
+        if (!connected) {
+            if (event.getRepeatCount() == 0) {
+                remoteBackDown = true;
+                remoteBackLongPressTriggered = false;
+            }
+            return true;
+        }
+
+        if (event.getRepeatCount() == 0) {
+            remoteBackDown = true;
+            remoteBackLongPressTriggered = false;
+            remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
+            remoteHandler.postDelayed(remoteBackLongPressRunnable, REMOTE_BACK_LONG_PRESS_DELAY_MS);
+        }
+        else if (remoteBackDown && !remoteBackLongPressTriggered &&
+                (event.getEventTime() - event.getDownTime() >= REMOTE_BACK_LONG_PRESS_DELAY_MS ||
+                        (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0)) {
+            remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
+            remoteBackLongPressTriggered = true;
+            showRemoteExitMenu();
+        }
+        return true;
+    }
+
+    private boolean handleRemoteBackUp(KeyEvent event) {
+        remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
+
+        if (!connected) {
+            boolean wasDown = remoteBackDown;
+            remoteBackDown = false;
+            remoteBackLongPressTriggered = false;
+            if (wasDown) {
+                finish();
+            }
+            return true;
+        }
+
+        if (remoteBackDown && !remoteBackLongPressTriggered) {
+            if (grabbedInput && conn != null) {
+                sendRemoteKeyTap(KeyboardTranslator.VK_ESCAPE);
+            }
+        }
+        remoteBackDown = false;
+        remoteBackLongPressTriggered = false;
+        return true;
+    }
+
+    private void quitHostSessionAndFinish() {
+        final Context appContext = getApplicationContext();
+        final String host = streamHost;
+        final int port = streamPort;
+        final int httpsPort = streamHttpsPort;
+        final String uniqueId = streamUniqueId;
+        final byte[] derCertData = streamServerCert;
+        final boolean preferHttps = streamPreferHttps;
+        final String currentAppName = appName != null ? appName : "app";
+
+        stopConnection();
+        finish();
+
+        if (host == null || uniqueId == null) {
+            return;
+        }
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String message;
+                try {
+                    X509Certificate serverCert = null;
+                    if (derCertData != null) {
+                        serverCert = (X509Certificate) CertificateFactory.getInstance("X.509")
+                                .generateCertificate(new ByteArrayInputStream(derCertData));
+                    }
+                    NvHTTP httpConn = new NvHTTP(
+                            new ComputerDetails.AddressTuple(host, port),
+                            httpsPort,
+                            uniqueId,
+                            serverCert,
+                            PlatformBinding.getCryptoProvider(appContext),
+                            preferHttps);
+                    if (httpConn.quitApp()) {
+                        message = appContext.getResources().getString(R.string.applist_quit_success) + " " + currentAppName;
+                    }
+                    else {
+                        message = appContext.getResources().getString(R.string.applist_quit_fail) + " " + currentAppName;
+                    }
+                } catch (Exception e) {
+                    e.printStackTrace();
+                    message = appContext.getResources().getString(R.string.applist_quit_fail) + " " + currentAppName;
+                }
+
+                final String toastMessage = message;
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(appContext, toastMessage, Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showRemoteExitMenu() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+
+        dismissRemoteExitMenu();
+        ignoreCurrentBackHoldInMenu = remoteBackDown;
+        releaseAllRemoteInputs();
+
+        final CharSequence[] items = new CharSequence[] {
+                getString(R.string.remote_menu_resume),
+                getString(R.string.remote_menu_keyboard),
+                getString(R.string.remote_menu_left_click),
+                getString(R.string.remote_menu_right_click),
+                getString(R.string.remote_menu_fullscreen),
+                getString(R.string.remote_menu_alt_f4),
+                getString(R.string.remote_menu_disconnect),
+                getString(R.string.remote_menu_quit_session)
+        };
+
+        final boolean[] dialogBackPressStarted = new boolean[] { false };
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.remote_exit_menu_title)
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialogInterface, int which) {
+                        switch (which) {
+                            case 0: // Resume Stream
+                                break;
+                            case 1: // Show On-Screen Keyboard
+                                if (streamView != null) {
+                                    streamView.requestFocus();
+                                }
+                                remoteHandler.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (!isFinishing() && !isDestroyed()) {
+                                            toggleKeyboard();
+                                        }
+                                    }
+                                }, 150);
+                                break;
+                            case 2: // Send Left Mouse Click
+                                sendRemoteMouseClick(MouseButtonPacket.BUTTON_LEFT);
+                                break;
+                            case 3: // Send Right Mouse Click
+                                sendRemoteMouseClick(MouseButtonPacket.BUTTON_RIGHT);
+                                break;
+                            case 4: // Toggle Fullscreen (F11)
+                                sendRemoteKeyTap(KeyboardTranslator.VK_F11);
+                                break;
+                            case 5: // Close Host Window (Alt+F4)
+                                sendRemoteAltF4();
+                                break;
+                            case 6: // Disconnect Stream
+                                finish();
+                                break;
+                            case 7: // Quit Session on Host PC
+                                quitHostSessionAndFinish();
+                                break;
+                            default:
+                                break;
+                        }
+                    }
+                })
+                .setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    @Override
+                    public void onDismiss(DialogInterface dialogInterface) {
+                        if (remoteExitMenuDialog == dialogInterface) {
+                            remoteExitMenuDialog = null;
+                        }
+                        ignoreCurrentBackHoldInMenu = false;
+                        if (streamView != null && !isFinishing() && !isDestroyed()) {
+                            streamView.requestFocus();
+                            hideSystemUi(50);
+                        }
+                    }
+                })
+                .create();
+
+        dialog.setCanceledOnTouchOutside(true);
+        dialog.setCancelable(false);
+        dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
+            @Override
+            public boolean onKey(DialogInterface dialogInterface, int keyCode, KeyEvent event) {
+                if (isRemoteBackEvent(event)) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        if (ignoreCurrentBackHoldInMenu && event.getRepeatCount() > 0) {
+                            return true;
+                        }
+                        if (event.getRepeatCount() == 0) {
+                            ignoreCurrentBackHoldInMenu = false;
+                            dialogBackPressStarted[0] = true;
+                        }
+                        else if (dialogBackPressStarted[0] &&
+                                (event.getEventTime() - event.getDownTime() >= REMOTE_BACK_LONG_PRESS_DELAY_MS ||
+                                        (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0)) {
+                            dialogBackPressStarted[0] = false;
+                            dialogInterface.dismiss();
+                        }
+                        return true;
+                    }
+                    else if (event.getAction() == KeyEvent.ACTION_UP) {
+                        if (ignoreCurrentBackHoldInMenu) {
+                            ignoreCurrentBackHoldInMenu = false;
+                            remoteBackDown = false;
+                            remoteBackLongPressTriggered = false;
+                            return true;
+                        }
+                        if (dialogBackPressStarted[0]) {
+                            dialogBackPressStarted[0] = false;
+                            dialogInterface.dismiss();
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
+        });
+
+        remoteExitMenuDialog = dialog;
+        dialog.show();
+    }
+
+    private boolean handleTvRemoteKeyDown(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        if (isSystemPowerKey(keyCode)) {
+            return false;
+        }
+
+        if (isRemoteBackEvent(event)) {
+            return handleRemoteBackDown(event);
+        }
+
+        if (!connected || !grabbedInput) {
+            return false;
+        }
+
+        int bindingKey = getRemoteEventBindingKey(event);
+        if (activeRemoteInputs.indexOfKey(bindingKey) >= 0) {
+            // Already active (repeat event or re-dispatch)
+            return true;
+        }
+
+        RemoteInputBinding binding = resolveRemoteBinding(event);
+        if (binding != null) {
+            activeRemoteInputs.put(bindingKey, binding);
+            sendRemoteBindingDown(binding);
+            return true;
+        }
+
+        if (isLocalVolumeKey(keyCode)) {
+            return false;
+        }
+
+        if (handleSpecialKeys(keyCode, true)) {
+            return true;
+        }
+
+        short translated = keyboardTranslator.translate(keyCode, event.getDeviceId());
+        if (translated != 0) {
+            byte modifier = getModifierState(event);
+            byte flags = keyboardTranslator.hasNormalizedMapping(keyCode, event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED;
+            RemoteInputBinding translatedBinding = RemoteInputBinding.translatedKey(translated, modifier, flags);
+            activeRemoteInputs.put(bindingKey, translatedBinding);
+            sendRemoteBindingDown(translatedBinding);
+            return true;
+        }
+
+        int unicodeChar = event.getUnicodeChar();
+        if ((unicodeChar & KeyCharacterMap.COMBINING_ACCENT) == 0 && (unicodeChar & KeyCharacterMap.COMBINING_ACCENT_MASK) != 0) {
+            conn.sendUtf8Text("" + (char) unicodeChar);
+            return true;
+        }
+
+        LimeLog.info("Unhandled TV remote key down: keyCode=" + keyCode + " scanCode=" + event.getScanCode());
+        return true;
+    }
+
+    private boolean handleTvRemoteKeyUp(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        if (isSystemPowerKey(keyCode)) {
+            return false;
+        }
+
+        if (isRemoteBackEvent(event)) {
+            return handleRemoteBackUp(event);
+        }
+
+        int bindingKey = getRemoteEventBindingKey(event);
+        RemoteInputBinding activeBinding = activeRemoteInputs.get(bindingKey);
+        if (activeBinding != null) {
+            activeRemoteInputs.remove(bindingKey);
+            byte modifier = activeBinding.trackDynamicModifiers ? getModifierState(event) : activeBinding.modifier;
+            sendRemoteBindingUp(activeBinding, modifier);
+            return true;
+        }
+
+        if (isLocalVolumeKey(keyCode) && !prefConfig.tvRemoteHostVolume) {
+            return false;
+        }
+
+        if (!connected || !grabbedInput) {
+            return false;
+        }
+
+        if (handleSpecialKeys(keyCode, false)) {
+            return true;
+        }
+
+        return true;
+    }
+
+    @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         return handleKeyDown(event) || super.onKeyDown(keyCode, event);
     }
@@ -1378,6 +2220,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Always return true, otherwise the back press will be propagated
             // up to the parent and finish the activity.
             return true;
+        }
+
+        if (shouldUseTvRemoteMode(event)) {
+            return handleTvRemoteKeyDown(event);
         }
 
         boolean handled = false;
@@ -1463,6 +2309,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Always return true, otherwise the back press will be propagated
             // up to the parent and finish the activity.
             return true;
+        }
+
+        if (shouldUseTvRemoteMode(event)) {
+            return handleTvRemoteKeyUp(event);
         }
 
         boolean handled = false;
