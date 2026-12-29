@@ -30,6 +30,8 @@ public class PreferenceConfiguration {
     }
 
     public enum RemoteMenuAction {
+        SIDEBAR,
+        XINPUT_MENU,
         CONTEXT_MENU,
         RIGHT_CLICK,
         FULLSCREEN,
@@ -86,7 +88,7 @@ public class PreferenceConfiguration {
     private static final String TV_REMOTE_MENU_ACTION_PREF_STRING = "list_tv_remote_menu_action";
     private static final String TV_REMOTE_HOST_VOLUME_PREF_STRING = "checkbox_tv_remote_host_volume";
 
-    static final String DEFAULT_RESOLUTION = "1280x720";
+    static final String DEFAULT_RESOLUTION = "1920x1080";
     static final String DEFAULT_FPS = "60";
     private static final boolean DEFAULT_STRETCH = false;
     private static final boolean DEFAULT_SOPS = true;
@@ -97,7 +99,7 @@ public class PreferenceConfiguration {
     public static final String DEFAULT_LANGUAGE = "default";
     private static final boolean DEFAULT_MULTI_CONTROLLER = true;
     private static final boolean DEFAULT_USB_DRIVER = true;
-    private static final String DEFAULT_VIDEO_FORMAT = "auto";
+    private static final String DEFAULT_VIDEO_FORMAT = "forceh265";
 
     private static final boolean ONSCREEN_CONTROLLER_DEFAULT = false;
     private static final boolean ONLY_L3_R3_DEFAULT = false;
@@ -117,7 +119,7 @@ public class PreferenceConfiguration {
     private static final boolean DEFAULT_TOUCHSCREEN_TRACKPAD = true;
     private static final String DEFAULT_AUDIO_CONFIG = "2"; // Stereo
     private static final boolean DEFAULT_LATENCY_TOAST = false;
-    private static final String DEFAULT_FRAME_PACING = "latency";
+    private static final String DEFAULT_FRAME_PACING = "balanced";
     private static final boolean DEFAULT_ABSOLUTE_MOUSE_MODE = false;
     private static final boolean DEFAULT_ENABLE_AUDIO_FX = false;
     private static final boolean DEFAULT_REDUCE_REFRESH_RATE = false;
@@ -127,7 +129,7 @@ public class PreferenceConfiguration {
     private static final boolean DEFAULT_GAMEPAD_MOTION_FALLBACK = false;
     private static final boolean DEFAULT_TV_REMOTE_MODE = true;
     private static final String DEFAULT_TV_REMOTE_OK_ACTION = "enter";
-    private static final String DEFAULT_TV_REMOTE_MENU_ACTION = "context_menu";
+    private static final String DEFAULT_TV_REMOTE_MENU_ACTION = "sidebar";
     private static final boolean DEFAULT_TV_REMOTE_HOST_VOLUME = false;
 
     public static final int FRAME_PACING_MIN_LATENCY = 0;
@@ -420,7 +422,7 @@ public class PreferenceConfiguration {
         }
         else {
             // Should never get here
-            return FRAME_PACING_MIN_LATENCY;
+            return FRAME_PACING_BALANCED;
         }
     }
 
@@ -458,7 +460,13 @@ public class PreferenceConfiguration {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
 
         String str = prefs.getString(TV_REMOTE_MENU_ACTION_PREF_STRING, DEFAULT_TV_REMOTE_MENU_ACTION);
-        if (str.equals("right_click")) {
+        if (str.equals("xinput_menu")) {
+            return RemoteMenuAction.XINPUT_MENU;
+        }
+        else if (str.equals("context_menu")) {
+            return RemoteMenuAction.CONTEXT_MENU;
+        }
+        else if (str.equals("right_click")) {
             return RemoteMenuAction.RIGHT_CLICK;
         }
         else if (str.equals("fullscreen")) {
@@ -468,8 +476,35 @@ public class PreferenceConfiguration {
             return RemoteMenuAction.SPACE;
         }
         else {
-            return RemoteMenuAction.CONTEXT_MENU;
+            return RemoteMenuAction.SIDEBAR;
         }
+    }
+
+    public static void setTvRemoteMenuAction(Context context, RemoteMenuAction action) {
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
+        String value;
+        switch (action) {
+            case XINPUT_MENU:
+                value = "xinput_menu";
+                break;
+            case CONTEXT_MENU:
+                value = "context_menu";
+                break;
+            case RIGHT_CLICK:
+                value = "right_click";
+                break;
+            case FULLSCREEN:
+                value = "fullscreen";
+                break;
+            case SPACE:
+                value = "space";
+                break;
+            case SIDEBAR:
+            default:
+                value = "sidebar";
+                break;
+        }
+        prefs.edit().putString(TV_REMOTE_MENU_ACTION_PREF_STRING, value).apply();
     }
 
     public static void resetStreamingSettings(Context context) {

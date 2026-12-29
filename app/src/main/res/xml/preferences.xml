@@ -10,7 +10,7 @@
             android:summary="@string/summary_resolution_list"
             android:entries="@array/resolution_names"
             android:entryValues="@array/resolution_values"
-            android:defaultValue="1280x720" />
+            android:defaultValue="1920x1080" />
         <ListPreference
             android:key="list_fps"
             android:title="@string/title_fps_list"
@@ -35,7 +35,7 @@
             android:entries="@array/video_frame_pacing_names"
             android:entryValues="@array/video_frame_pacing_values"
             android:summary="@string/summary_frame_pacing"
-            android:defaultValue="latency" />
+            android:defaultValue="balanced" />
         <CheckBoxPreference
             android:key="checkbox_stretch_video"
             android:title="@string/title_checkbox_stretch_video"
@@ -147,9 +147,9 @@
             android:dependency="checkbox_tv_remote_mode"
             android:title="@string/title_tv_remote_menu_action"
             android:summary="@string/summary_tv_remote_menu_action"
-            android:entries="@array/tv_remote_menu_action_names"
-            android:entryValues="@array/tv_remote_menu_action_values"
-            android:defaultValue="context_menu" />
+            android:entries="@array/nuvio_remote_menu_action_names"
+            android:entryValues="@array/nuvio_remote_menu_action_values"
+            android:defaultValue="sidebar" />
         <CheckBoxPreference
             android:key="checkbox_tv_remote_host_volume"
             android:dependency="checkbox_tv_remote_mode"
@@ -274,7 +274,7 @@
             android:entries="@array/video_format_names"
             android:entryValues="@array/video_format_values"
             android:summary="@string/summary_video_format"
-            android:defaultValue="auto" />
+            android:defaultValue="forceh265" />
         <CheckBoxPreference
             android:key="checkbox_enable_hdr"
             android:title="@string/title_enable_hdr"

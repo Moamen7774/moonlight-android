@@ -64,8 +64,10 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Rational;
 import android.util.SparseArray;
+import android.util.SparseLongArray;
 import android.view.Display;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -115,8 +117,19 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private static final int STYLUS_UP_DEAD_ZONE_RADIUS = 50;
 
     private static final int THREE_FINGER_TAP_THRESHOLD = 300;
+    private static final long REMOTE_OK_LONG_PRESS_DELAY_MS = 500;
     private static final long REMOTE_BACK_LONG_PRESS_DELAY_MS = 550;
+    private static final long REMOTE_BACK_SHORT_PRESS_DEBOUNCE_MS = 300;
     private static final long REMOTE_TAP_DURATION_MS = 30;
+    private static final long REMOTE_GAMEPAD_TAP_DURATION_MS = 80;
+    private static final long REMOTE_REPEAT_INITIAL_DELAY_MS = 300;
+    private static final long REMOTE_REPEAT_INTERVAL_MS = 120;
+
+    private static final int REMOTE_VK_LSHIFT = 0xA0;
+    private static final int REMOTE_VK_LCONTROL = 0xA2;
+    private static final int REMOTE_VK_F10 = 0x79;
+    private static final int REMOTE_VK_B = KeyboardTranslator.VK_A + ('B' - 'A');
+    private static final int REMOTE_VK_K = KeyboardTranslator.VK_A + ('K' - 'A');
 
     private static final class RemoteInputBinding {
         final short primaryKeyMap;
@@ -124,39 +137,62 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         final byte mouseButton;
         final byte modifier;
         final byte flags;
+        final int gamepadButtonFlag;
+        final boolean chordTap;
+        final boolean repeatableTap;
+        final boolean singleTap;
         final boolean trackDynamicModifiers;
 
         RemoteInputBinding(short primaryKeyMap, short secondaryKeyMap, byte mouseButton,
-                           byte modifier, byte flags, boolean trackDynamicModifiers) {
+                           byte modifier, byte flags, int gamepadButtonFlag,
+                           boolean chordTap, boolean repeatableTap, boolean singleTap,
+                           boolean trackDynamicModifiers) {
             this.primaryKeyMap = primaryKeyMap;
             this.secondaryKeyMap = secondaryKeyMap;
             this.mouseButton = mouseButton;
             this.modifier = modifier;
             this.flags = flags;
+            this.gamepadButtonFlag = gamepadButtonFlag;
+            this.chordTap = chordTap;
+            this.repeatableTap = repeatableTap;
+            this.singleTap = singleTap;
             this.trackDynamicModifiers = trackDynamicModifiers;
         }
 
-        static RemoteInputBinding key(int vkCode) {
+        static RemoteInputBinding repeatableKey(int vkCode) {
             return new RemoteInputBinding(KeyboardTranslator.toKeyMap(vkCode), (short) 0, (byte) 0,
-                    (byte) 0, (byte) 0, false);
+                    (byte) 0, (byte) 0, 0, false, true, false, false);
+        }
+
+        static RemoteInputBinding repeatableDualKey(int primaryVk, int secondaryVk) {
+            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(primaryVk),
+                    KeyboardTranslator.toKeyMap(secondaryVk), (byte) 0,
+                    (byte) 0, (byte) 0, 0, false, true, false, false);
+        }
+
+        static RemoteInputBinding keyTap(int vkCode) {
+            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(vkCode), (short) 0, (byte) 0,
+                    (byte) 0, (byte) 0, 0, false, false, true, false);
+        }
+
+        static RemoteInputBinding chordTap(byte modifiers, int vkCode) {
+            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(vkCode), (short) 0, (byte) 0,
+                    modifiers, (byte) 0, 0, true, false, true, false);
+        }
+
+        static RemoteInputBinding gamepadTap(int buttonFlag) {
+            return new RemoteInputBinding((short) 0, (short) 0, (byte) 0,
+                    (byte) 0, (byte) 0, buttonFlag, false, false, true, false);
         }
 
         static RemoteInputBinding translatedKey(short keyMap, byte modifier, byte flags) {
-            return new RemoteInputBinding(keyMap, (short) 0, (byte) 0, modifier, flags, true);
-        }
-
-        static RemoteInputBinding dualKey(int primaryVk, int secondaryVk) {
-            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(primaryVk),
-                    KeyboardTranslator.toKeyMap(secondaryVk), (byte) 0, (byte) 0, (byte) 0, false);
+            return new RemoteInputBinding(keyMap, (short) 0, (byte) 0,
+                    modifier, flags, 0, false, false, false, true);
         }
 
         static RemoteInputBinding mouse(byte mouseButton) {
-            return new RemoteInputBinding((short) 0, (short) 0, mouseButton, (byte) 0, (byte) 0, false);
-        }
-
-        static RemoteInputBinding keyAndMouse(int vkCode, byte mouseButton) {
-            return new RemoteInputBinding(KeyboardTranslator.toKeyMap(vkCode), (short) 0, mouseButton,
-                    (byte) 0, (byte) 0, false);
+            return new RemoteInputBinding((short) 0, (short) 0, mouseButton,
+                    (byte) 0, (byte) 0, 0, false, false, false, false);
         }
     }
 
@@ -214,16 +250,34 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private final Handler remoteHandler = new Handler(Looper.getMainLooper());
     private final SparseArray<RemoteInputBinding> activeRemoteInputs = new SparseArray<>();
+    private final SparseLongArray remoteRepeatDownTimeMs = new SparseLongArray();
+    private final SparseLongArray remoteRepeatLastTimeMs = new SparseLongArray();
     private final List<PendingRemoteRelease> pendingRemoteReleases = new ArrayList<>();
+    private final List<Integer> activeRemoteGamepadTapFlags = new ArrayList<>();
+    private int lastSentRemoteGamepadFlags = 0;
+    private boolean remoteVirtualGamepadAnnounced = false;
+    private boolean remoteOkDown = false;
+    private boolean remoteOkLongPressTriggered = false;
     private boolean remoteBackDown = false;
-    private boolean remoteBackLongPressTriggered = false;
+    private boolean longPressBackHeld = false;
+    private long lastRemoteBackShortPressMs = 0L;
     private boolean ignoreCurrentBackHoldInMenu = false;
     private AlertDialog remoteExitMenuDialog = null;
+    private final Runnable remoteOkLongPressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (remoteOkDown && !remoteOkLongPressTriggered && connected && grabbedInput &&
+                    !isFinishing() && !isDestroyed()) {
+                remoteOkLongPressTriggered = true;
+                sendRemoteChordTap(KeyboardPacket.MODIFIER_SHIFT, REMOTE_VK_F10);
+            }
+        }
+    };
     private final Runnable remoteBackLongPressRunnable = new Runnable() {
         @Override
         public void run() {
-            if (remoteBackDown && !remoteBackLongPressTriggered && connected && !isFinishing() && !isDestroyed()) {
-                remoteBackLongPressTriggered = true;
+            if (remoteBackDown && !longPressBackHeld && connected && !isFinishing() && !isDestroyed()) {
+                longPressBackHeld = true;
                 showRemoteExitMenu();
             }
         }
@@ -539,8 +593,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // of gamepads removed and replugged at runtime.
             gamepadMask = 1;
         }
-        if (prefConfig.onscreenController) {
-            // If we're using OSC, always set at least gamepad 1.
+        if (prefConfig.onscreenController || prefConfig.tvRemoteMode) {
+            // If we're using OSC or Mi TV Stick remote mode (for virtual XInput shortcut taps),
+            // always set at least gamepad 1 present on the host.
             gamepadMask |= 1;
         }
 
@@ -1175,8 +1230,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     protected void onDestroy() {
         super.onDestroy();
 
-        releaseAllRemoteInputs();
         dismissRemoteExitMenu();
+        releaseAllRemoteInputs();
+        remoteVirtualGamepadAnnounced = false;
+        lastSentRemoteGamepadFlags = 0;
 
         if (controllerHandler != null) {
             controllerHandler.destroy();
@@ -1205,8 +1262,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onPause() {
         if (isFinishing()) {
-            releaseAllRemoteInputs();
             dismissRemoteExitMenu();
+            releaseAllRemoteInputs();
 
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
@@ -1224,8 +1281,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     protected void onStop() {
         super.onStop();
 
-        releaseAllRemoteInputs();
         dismissRemoteExitMenu();
+        releaseAllRemoteInputs();
 
         SpinnerDialog.closeDialogs(this);
         Dialog.closeDialogs();
@@ -1516,6 +1573,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 (keyCode == KeyEvent.KEYCODE_UNKNOWN && (scanCode == 1 || scanCode == 158));
     }
 
+    private boolean isRemoteOkEvent(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        int scanCode = event.getScanCode();
+        return keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == KeyEvent.KEYCODE_ENTER ||
+                keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER ||
+                (keyCode == KeyEvent.KEYCODE_UNKNOWN &&
+                        (scanCode == 28 || scanCode == 96 || scanCode == 352 || scanCode == 353));
+    }
+
     private boolean shouldUseTvRemoteMode(KeyEvent event) {
         if (prefConfig == null || !prefConfig.tvRemoteMode) {
             return false;
@@ -1535,29 +1602,37 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         return 0x10000 | (event.getScanCode() & 0xFFFF);
     }
 
-    private RemoteInputBinding getOkActionBinding() {
+    private void sendRemoteOkShortPress() {
         switch (prefConfig.tvRemoteOkAction) {
             case LEFT_CLICK:
-                return RemoteInputBinding.mouse(MouseButtonPacket.BUTTON_LEFT);
+                sendRemoteMouseClick(MouseButtonPacket.BUTTON_LEFT);
+                break;
             case BOTH:
-                return RemoteInputBinding.keyAndMouse(KeyboardTranslator.VK_RETURN, MouseButtonPacket.BUTTON_LEFT);
+                sendRemoteKeyTap(KeyboardTranslator.VK_RETURN);
+                sendRemoteMouseClick(MouseButtonPacket.BUTTON_LEFT);
+                break;
             case ENTER:
             default:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_RETURN);
+                sendRemoteKeyTap(KeyboardTranslator.VK_RETURN);
+                break;
         }
     }
 
     private RemoteInputBinding getMenuActionBinding() {
         switch (prefConfig.tvRemoteMenuAction) {
+            case XINPUT_MENU:
+                return RemoteInputBinding.gamepadTap(ControllerPacket.PLAY_FLAG);
+            case CONTEXT_MENU:
+                return RemoteInputBinding.keyTap(KeyboardTranslator.VK_APPS);
             case RIGHT_CLICK:
                 return RemoteInputBinding.mouse(MouseButtonPacket.BUTTON_RIGHT);
             case FULLSCREEN:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+                return RemoteInputBinding.keyTap(KeyboardTranslator.VK_F11);
             case SPACE:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
-            case CONTEXT_MENU:
+                return RemoteInputBinding.keyTap(KeyboardTranslator.VK_SPACE);
+            case SIDEBAR:
             default:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_APPS);
+                return RemoteInputBinding.chordTap(KeyboardPacket.MODIFIER_CTRL, REMOTE_VK_B);
         }
     }
 
@@ -1565,48 +1640,42 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private RemoteInputBinding resolveRemoteBinding(KeyEvent event) {
         int keyCode = event.getKeyCode();
         switch (keyCode) {
-            // D-Pad navigation
+            // D-Pad navigation (navigates UI outside Player; seek / volume in Player)
             case KeyEvent.KEYCODE_DPAD_UP:
             case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_UP:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_UP);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_UP);
             case KeyEvent.KEYCODE_DPAD_DOWN:
             case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_DOWN:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_DOWN);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_DOWN);
             case KeyEvent.KEYCODE_DPAD_LEFT:
             case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_LEFT:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_LEFT);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_LEFT);
             case KeyEvent.KEYCODE_DPAD_RIGHT:
             case KeyEvent.KEYCODE_SYSTEM_NAVIGATION_RIGHT:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_RIGHT);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_RIGHT);
             case KeyEvent.KEYCODE_DPAD_UP_LEFT:
-                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_UP, KeyboardTranslator.VK_LEFT);
+                return RemoteInputBinding.repeatableDualKey(KeyboardTranslator.VK_UP, KeyboardTranslator.VK_LEFT);
             case KeyEvent.KEYCODE_DPAD_UP_RIGHT:
-                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_UP, KeyboardTranslator.VK_RIGHT);
+                return RemoteInputBinding.repeatableDualKey(KeyboardTranslator.VK_UP, KeyboardTranslator.VK_RIGHT);
             case KeyEvent.KEYCODE_DPAD_DOWN_LEFT:
-                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_DOWN, KeyboardTranslator.VK_LEFT);
+                return RemoteInputBinding.repeatableDualKey(KeyboardTranslator.VK_DOWN, KeyboardTranslator.VK_LEFT);
             case KeyEvent.KEYCODE_DPAD_DOWN_RIGHT:
-                return RemoteInputBinding.dualKey(KeyboardTranslator.VK_DOWN, KeyboardTranslator.VK_RIGHT);
+                return RemoteInputBinding.repeatableDualKey(KeyboardTranslator.VK_DOWN, KeyboardTranslator.VK_RIGHT);
 
-            // Center OK / Enter
-            case KeyEvent.KEYCODE_DPAD_CENTER:
-            case KeyEvent.KEYCODE_ENTER:
-            case KeyEvent.KEYCODE_NUMPAD_ENTER:
-                return getOkActionBinding();
-
-            // Volume
+            // Volume (stays on local TV/CEC by default)
             case KeyEvent.KEYCODE_VOLUME_UP:
-                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_UP) : null;
+                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_VOLUME_UP) : null;
             case KeyEvent.KEYCODE_VOLUME_DOWN:
-                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_DOWN) : null;
+                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_VOLUME_DOWN) : null;
             case KeyEvent.KEYCODE_VOLUME_MUTE:
             case KeyEvent.KEYCODE_MUTE:
-                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_MUTE) : null;
+                return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.keyTap(KeyboardTranslator.VK_VOLUME_MUTE) : null;
 
             // Home (when delivered to activity)
             case KeyEvent.KEYCODE_HOME:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_LWIN);
+                return RemoteInputBinding.keyTap(KeyboardTranslator.VK_LWIN);
 
-            // Menu / Options / Apps
+            // Menu / Options / Apps (Ctrl+B Sidebar or XInput Menu Episodes, selectable)
             case KeyEvent.KEYCODE_MENU:
             case KeyEvent.KEYCODE_ALL_APPS:
             case KeyEvent.KEYCODE_APP_SWITCH:
@@ -1626,60 +1695,59 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
             case KeyEvent.KEYCODE_MEDIA_PLAY:
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
-            case KeyEvent.KEYCODE_HEADSETHOOK:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
             case KeyEvent.KEYCODE_MEDIA_STOP:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_MEDIA_STOP);
+            case KeyEvent.KEYCODE_HEADSETHOOK:
+                return RemoteInputBinding.keyTap(KeyboardTranslator.VK_SPACE);
             case KeyEvent.KEYCODE_MEDIA_NEXT:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_MEDIA_NEXT_TRACK);
+                return RemoteInputBinding.keyTap(KeyboardTranslator.VK_MEDIA_NEXT_TRACK);
             case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_MEDIA_PREV_TRACK);
+                return RemoteInputBinding.keyTap(KeyboardTranslator.VK_MEDIA_PREV_TRACK);
             case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
             case KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD:
             case KeyEvent.KEYCODE_MEDIA_STEP_FORWARD:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_RIGHT);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_RIGHT);
             case KeyEvent.KEYCODE_MEDIA_REWIND:
             case KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD:
             case KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_LEFT);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_LEFT);
             case KeyEvent.KEYCODE_CHANNEL_UP:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_PAGE_UP);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_PAGE_UP);
             case KeyEvent.KEYCODE_CHANNEL_DOWN:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_PAGE_DOWN);
-            case KeyEvent.KEYCODE_CAPTIONS:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_A + ('C' - 'A'));
-            case KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_LAUNCH_MEDIA_SELECT);
-            case KeyEvent.KEYCODE_FULLSCREEN:
-            case KeyEvent.KEYCODE_TV_ZOOM_MODE:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+                return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_PAGE_DOWN);
+
+            // Search -> Ctrl+K
             case KeyEvent.KEYCODE_SEARCH:
             case KeyEvent.KEYCODE_ASSIST:
             case KeyEvent.KEYCODE_VOICE_ASSIST:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_BROWSER_SEARCH);
+                return RemoteInputBinding.chordTap(KeyboardPacket.MODIFIER_CTRL, REMOTE_VK_K);
 
-            // Dedicated app shortcut and partner buttons (Netflix, Prime Video, etc.)
+            // Dedicated shortcut buttons mapped to virtual XInput taps for NuvioDesktop
+            // Subtitles -> XInput Y
+            case KeyEvent.KEYCODE_CAPTIONS:
             case KeyEvent.KEYCODE_VIDEO_APP_1:
             case KeyEvent.KEYCODE_FEATURED_APP_1:
             case KeyEvent.KEYCODE_DEMO_APP_1:
             case KeyEvent.KEYCODE_PROG_RED:
             case KeyEvent.KEYCODE_MACRO_1:
             case KeyEvent.KEYCODE_BUTTON_1:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
+                return RemoteInputBinding.gamepadTap(ControllerPacket.Y_FLAG);
+            // Audio Track -> XInput X
+            case KeyEvent.KEYCODE_MEDIA_AUDIO_TRACK:
             case KeyEvent.KEYCODE_VIDEO_APP_2:
             case KeyEvent.KEYCODE_FEATURED_APP_2:
             case KeyEvent.KEYCODE_DEMO_APP_2:
             case KeyEvent.KEYCODE_PROG_GREEN:
             case KeyEvent.KEYCODE_MACRO_2:
             case KeyEvent.KEYCODE_BUTTON_2:
-                return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+                return RemoteInputBinding.gamepadTap(ControllerPacket.X_FLAG);
+            // Sources / Streams -> XInput View
             case KeyEvent.KEYCODE_VIDEO_APP_3:
             case KeyEvent.KEYCODE_FEATURED_APP_3:
             case KeyEvent.KEYCODE_DEMO_APP_3:
             case KeyEvent.KEYCODE_PROG_YELLOW:
             case KeyEvent.KEYCODE_MACRO_3:
             case KeyEvent.KEYCODE_BUTTON_3:
-                return RemoteInputBinding.mouse(MouseButtonPacket.BUTTON_RIGHT);
+                return RemoteInputBinding.gamepadTap(ControllerPacket.BACK_FLAG);
             case KeyEvent.KEYCODE_VIDEO_APP_4:
             case KeyEvent.KEYCODE_VIDEO_APP_5:
             case KeyEvent.KEYCODE_VIDEO_APP_6:
@@ -1708,18 +1776,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             case KeyEvent.KEYCODE_UNKNOWN:
                 switch (event.getScanCode()) {
                     case 103:
-                        return RemoteInputBinding.key(KeyboardTranslator.VK_UP);
+                        return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_UP);
                     case 108:
-                        return RemoteInputBinding.key(KeyboardTranslator.VK_DOWN);
+                        return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_DOWN);
                     case 105:
-                        return RemoteInputBinding.key(KeyboardTranslator.VK_LEFT);
+                        return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_LEFT);
                     case 106:
-                        return RemoteInputBinding.key(KeyboardTranslator.VK_RIGHT);
-                    case 28:
-                    case 96:
-                    case 352:
-                    case 353:
-                        return getOkActionBinding();
+                        return RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_RIGHT);
                     case 139:
                     case 127:
                     case 357:
@@ -1729,22 +1792,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     case 377:
                         return getMenuActionBinding();
                     case 115:
-                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_UP) : null;
+                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_VOLUME_UP) : null;
                     case 114:
-                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_DOWN) : null;
+                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.repeatableKey(KeyboardTranslator.VK_VOLUME_DOWN) : null;
                     case 113:
-                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.key(KeyboardTranslator.VK_VOLUME_MUTE) : null;
+                        return prefConfig.tvRemoteHostVolume ? RemoteInputBinding.keyTap(KeyboardTranslator.VK_VOLUME_MUTE) : null;
                     case 164:
                     case 200:
                     case 207:
                     case 119:
-                        return RemoteInputBinding.key(KeyboardTranslator.VK_SPACE);
-                    case 372:
+                    case 128:
+                        return RemoteInputBinding.keyTap(KeyboardTranslator.VK_SPACE);
                     case 370:
-                        return RemoteInputBinding.key(KeyboardTranslator.VK_A + ('C' - 'A'));
-                    case 373:
-                    case 375:
-                        return RemoteInputBinding.key(KeyboardTranslator.VK_F11);
+                    case 372:
+                        return RemoteInputBinding.gamepadTap(ControllerPacket.Y_FLAG);
+                    case 392:
+                        return RemoteInputBinding.gamepadTap(ControllerPacket.X_FLAG);
                     default:
                         return null;
                 }
@@ -1784,10 +1847,48 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    private void sendRemoteBindingTap(final RemoteInputBinding binding) {
+        if (conn == null) {
+            return;
+        }
+        if (binding.gamepadButtonFlag != 0) {
+            sendRemoteGamepadTap(binding.gamepadButtonFlag);
+            return;
+        }
+        if (binding.chordTap) {
+            sendRemoteChordKeyMapTap(binding.modifier, binding.primaryKeyMap);
+            return;
+        }
+        if (binding.primaryKeyMap != 0) {
+            conn.sendKeyboardInput(binding.primaryKeyMap, KeyboardPacket.KEY_DOWN, binding.modifier, binding.flags);
+        }
+        if (binding.secondaryKeyMap != 0) {
+            conn.sendKeyboardInput(binding.secondaryKeyMap, KeyboardPacket.KEY_DOWN, binding.modifier, binding.flags);
+        }
+        scheduleRemoteRelease(new Runnable() {
+            @Override
+            public void run() {
+                if (conn == null) {
+                    return;
+                }
+                if (binding.secondaryKeyMap != 0) {
+                    conn.sendKeyboardInput(binding.secondaryKeyMap, KeyboardPacket.KEY_UP, binding.modifier, binding.flags);
+                }
+                if (binding.primaryKeyMap != 0) {
+                    conn.sendKeyboardInput(binding.primaryKeyMap, KeyboardPacket.KEY_UP, binding.modifier, binding.flags);
+                }
+            }
+        }, REMOTE_TAP_DURATION_MS);
+    }
+
     private void scheduleRemoteRelease(Runnable releaseAction) {
+        scheduleRemoteRelease(releaseAction, REMOTE_TAP_DURATION_MS);
+    }
+
+    private void scheduleRemoteRelease(Runnable releaseAction, long delayMs) {
         PendingRemoteRelease pending = new PendingRemoteRelease(releaseAction, pendingRemoteReleases);
         pendingRemoteReleases.add(pending);
-        remoteHandler.postDelayed(pending.scheduledRunnable, REMOTE_TAP_DURATION_MS);
+        remoteHandler.postDelayed(pending.scheduledRunnable, delayMs);
     }
 
     private void sendRemoteKeyTap(int vkCode) {
@@ -1803,7 +1904,125 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     conn.sendKeyboardInput(keyMap, KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
                 }
             }
-        });
+        }, REMOTE_TAP_DURATION_MS);
+    }
+
+    private void sendRemoteChordTap(byte modifiers, int vkCode) {
+        sendRemoteChordKeyMapTap(modifiers, KeyboardTranslator.toKeyMap(vkCode));
+    }
+
+    private void sendRemoteChordKeyMapTap(final byte modifiers, final short keyMap) {
+        if (conn == null || keyMap == 0) {
+            return;
+        }
+        final short ctrlKeyMap = KeyboardTranslator.toKeyMap(REMOTE_VK_LCONTROL);
+        final short shiftKeyMap = KeyboardTranslator.toKeyMap(REMOTE_VK_LSHIFT);
+        final short altKeyMap = KeyboardTranslator.toKeyMap(KeyboardTranslator.VK_LMENU);
+        byte currentMods = 0;
+
+        if ((modifiers & KeyboardPacket.MODIFIER_CTRL) != 0) {
+            currentMods |= KeyboardPacket.MODIFIER_CTRL;
+            conn.sendKeyboardInput(ctrlKeyMap, KeyboardPacket.KEY_DOWN, currentMods, (byte) 0);
+        }
+        if ((modifiers & KeyboardPacket.MODIFIER_SHIFT) != 0) {
+            currentMods |= KeyboardPacket.MODIFIER_SHIFT;
+            conn.sendKeyboardInput(shiftKeyMap, KeyboardPacket.KEY_DOWN, currentMods, (byte) 0);
+        }
+        if ((modifiers & KeyboardPacket.MODIFIER_ALT) != 0) {
+            currentMods |= KeyboardPacket.MODIFIER_ALT;
+            conn.sendKeyboardInput(altKeyMap, KeyboardPacket.KEY_DOWN, currentMods, (byte) 0);
+        }
+
+        conn.sendKeyboardInput(keyMap, KeyboardPacket.KEY_DOWN, modifiers, (byte) 0);
+        scheduleRemoteRelease(new Runnable() {
+            @Override
+            public void run() {
+                if (conn == null) {
+                    return;
+                }
+                conn.sendKeyboardInput(keyMap, KeyboardPacket.KEY_UP, modifiers, (byte) 0);
+                byte remainingMods = modifiers;
+                if ((modifiers & KeyboardPacket.MODIFIER_ALT) != 0) {
+                    remainingMods &= ~KeyboardPacket.MODIFIER_ALT;
+                    conn.sendKeyboardInput(altKeyMap, KeyboardPacket.KEY_UP, remainingMods, (byte) 0);
+                }
+                if ((modifiers & KeyboardPacket.MODIFIER_SHIFT) != 0) {
+                    remainingMods &= ~KeyboardPacket.MODIFIER_SHIFT;
+                    conn.sendKeyboardInput(shiftKeyMap, KeyboardPacket.KEY_UP, remainingMods, (byte) 0);
+                }
+                if ((modifiers & KeyboardPacket.MODIFIER_CTRL) != 0) {
+                    remainingMods &= ~KeyboardPacket.MODIFIER_CTRL;
+                    conn.sendKeyboardInput(ctrlKeyMap, KeyboardPacket.KEY_UP, remainingMods, (byte) 0);
+                }
+            }
+        }, REMOTE_TAP_DURATION_MS);
+    }
+
+    private short getRemoteVirtualGamepadMask() {
+        if (prefConfig != null && !prefConfig.multiController) {
+            return 1;
+        }
+        return (short) (ControllerHandler.getAttachedControllerMask(this) | 1);
+    }
+
+    private void ensureRemoteVirtualGamepadArrived(short activeMask) {
+        if (remoteVirtualGamepadAnnounced || conn == null) {
+            return;
+        }
+        remoteVirtualGamepadAnnounced = true;
+        if ((ControllerHandler.getAttachedControllerMask(this) & 1) == 0) {
+            int supportedXboxButtons = ControllerPacket.A_FLAG |
+                    ControllerPacket.B_FLAG |
+                    ControllerPacket.X_FLAG |
+                    ControllerPacket.Y_FLAG |
+                    ControllerPacket.UP_FLAG |
+                    ControllerPacket.DOWN_FLAG |
+                    ControllerPacket.LEFT_FLAG |
+                    ControllerPacket.RIGHT_FLAG |
+                    ControllerPacket.LB_FLAG |
+                    ControllerPacket.RB_FLAG |
+                    ControllerPacket.PLAY_FLAG |
+                    ControllerPacket.BACK_FLAG |
+                    ControllerPacket.LS_CLK_FLAG |
+                    ControllerPacket.RS_CLK_FLAG;
+            conn.sendControllerArrivalEvent((byte) 0, activeMask,
+                    MoonBridge.LI_CTYPE_XBOX, supportedXboxButtons, (short) 0);
+        }
+    }
+
+    private void sendCurrentRemoteGamepadState() {
+        if (conn == null) {
+            return;
+        }
+        int combinedFlags = 0;
+        for (int i = 0; i < activeRemoteGamepadTapFlags.size(); i++) {
+            combinedFlags |= activeRemoteGamepadTapFlags.get(i);
+        }
+        short activeMask = getRemoteVirtualGamepadMask();
+        if (combinedFlags != 0) {
+            ensureRemoteVirtualGamepadArrived(activeMask);
+        }
+        if (combinedFlags != lastSentRemoteGamepadFlags || combinedFlags != 0) {
+            conn.sendControllerInput((short) 0, activeMask, combinedFlags,
+                    (byte) 0, (byte) 0, (short) 0, (short) 0, (short) 0, (short) 0);
+            lastSentRemoteGamepadFlags = combinedFlags;
+        }
+    }
+
+    private void sendRemoteGamepadTap(final int buttonFlag) {
+        if (conn == null) {
+            return;
+        }
+        final Integer boxedFlag = Integer.valueOf(buttonFlag);
+        activeRemoteGamepadTapFlags.add(boxedFlag);
+        sendCurrentRemoteGamepadState();
+        scheduleRemoteRelease(new Runnable() {
+            @Override
+            public void run() {
+                activeRemoteGamepadTapFlags.remove(boxedFlag);
+                sendCurrentRemoteGamepadState();
+            }
+        }, REMOTE_GAMEPAD_TAP_DURATION_MS);
     }
 
     private void sendRemoteMouseClick(final byte mouseButton) {
@@ -1818,38 +2037,32 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     conn.sendMouseButtonUp(mouseButton);
                 }
             }
-        });
+        }, REMOTE_TAP_DURATION_MS);
     }
 
     private void sendRemoteAltF4() {
-        if (conn == null) {
-            return;
-        }
-        final short altKeyMap = KeyboardTranslator.toKeyMap(KeyboardTranslator.VK_LMENU);
-        final short f4KeyMap = KeyboardTranslator.toKeyMap(KeyboardTranslator.VK_F4);
-        conn.sendKeyboardInput(altKeyMap, KeyboardPacket.KEY_DOWN, KeyboardPacket.MODIFIER_ALT, (byte) 0);
-        conn.sendKeyboardInput(f4KeyMap, KeyboardPacket.KEY_DOWN, KeyboardPacket.MODIFIER_ALT, (byte) 0);
-        scheduleRemoteRelease(new Runnable() {
-            @Override
-            public void run() {
-                if (conn != null) {
-                    conn.sendKeyboardInput(f4KeyMap, KeyboardPacket.KEY_UP, KeyboardPacket.MODIFIER_ALT, (byte) 0);
-                    conn.sendKeyboardInput(altKeyMap, KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
-                }
-            }
-        });
+        sendRemoteChordTap(KeyboardPacket.MODIFIER_ALT, KeyboardTranslator.VK_F4);
     }
 
     private void releaseAllRemoteInputs() {
         remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
+        remoteHandler.removeCallbacks(remoteOkLongPressRunnable);
+        remoteOkDown = false;
+        remoteOkLongPressTriggered = false;
         remoteBackDown = false;
-        remoteBackLongPressTriggered = false;
+        if (remoteExitMenuDialog == null) {
+            longPressBackHeld = false;
+        }
 
         for (int i = 0; i < activeRemoteInputs.size(); i++) {
             RemoteInputBinding binding = activeRemoteInputs.valueAt(i);
-            sendRemoteBindingUp(binding, binding.modifier);
+            if (!binding.repeatableTap && !binding.singleTap) {
+                sendRemoteBindingUp(binding, binding.modifier);
+            }
         }
         activeRemoteInputs.clear();
+        remoteRepeatDownTimeMs.clear();
+        remoteRepeatLastTimeMs.clear();
 
         if (!pendingRemoteReleases.isEmpty()) {
             List<PendingRemoteRelease> copy = new ArrayList<>(pendingRemoteReleases);
@@ -1858,6 +2071,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 remoteHandler.removeCallbacks(pending.scheduledRunnable);
                 pending.execute();
             }
+        }
+
+        activeRemoteGamepadTapFlags.clear();
+        if (lastSentRemoteGamepadFlags != 0 && conn != null) {
+            conn.sendControllerInput((short) 0, getRemoteVirtualGamepadMask(), 0,
+                    (byte) 0, (byte) 0, (short) 0, (short) 0, (short) 0, (short) 0);
+            lastSentRemoteGamepadFlags = 0;
         }
     }
 
@@ -1871,26 +2091,66 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    private boolean handleRemoteOkDown(KeyEvent event) {
+        if (!connected || !grabbedInput) {
+            return false;
+        }
+        if (event.getRepeatCount() == 0) {
+            remoteOkDown = true;
+            remoteOkLongPressTriggered = false;
+            remoteHandler.removeCallbacks(remoteOkLongPressRunnable);
+            remoteHandler.postDelayed(remoteOkLongPressRunnable, REMOTE_OK_LONG_PRESS_DELAY_MS);
+        }
+        else if (remoteOkDown && !remoteOkLongPressTriggered &&
+                (event.getEventTime() - event.getDownTime() >= REMOTE_OK_LONG_PRESS_DELAY_MS ||
+                        (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0)) {
+            remoteHandler.removeCallbacks(remoteOkLongPressRunnable);
+            remoteOkLongPressTriggered = true;
+            sendRemoteChordTap(KeyboardPacket.MODIFIER_SHIFT, REMOTE_VK_F10);
+        }
+        return true;
+    }
+
+    private boolean handleRemoteOkUp(KeyEvent event) {
+        remoteHandler.removeCallbacks(remoteOkLongPressRunnable);
+        if (remoteOkLongPressTriggered) {
+            // Consume trailing ACTION_UP so newly opened menus don't immediately re-trigger
+            remoteOkDown = false;
+            remoteOkLongPressTriggered = false;
+            return true;
+        }
+        if (remoteOkDown && connected && grabbedInput && conn != null) {
+            sendRemoteOkShortPress();
+        }
+        remoteOkDown = false;
+        remoteOkLongPressTriggered = false;
+        return true;
+    }
+
     private boolean handleRemoteBackDown(KeyEvent event) {
         if (!connected) {
             if (event.getRepeatCount() == 0) {
                 remoteBackDown = true;
-                remoteBackLongPressTriggered = false;
+                longPressBackHeld = false;
             }
             return true;
         }
 
         if (event.getRepeatCount() == 0) {
             remoteBackDown = true;
-            remoteBackLongPressTriggered = false;
+            longPressBackHeld = false;
             remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
             remoteHandler.postDelayed(remoteBackLongPressRunnable, REMOTE_BACK_LONG_PRESS_DELAY_MS);
         }
-        else if (remoteBackDown && !remoteBackLongPressTriggered &&
+        else if (longPressBackHeld) {
+            // Anti-cascade Back guard: swallow repeated ACTION_DOWN events while Back is held
+            return true;
+        }
+        else if (remoteBackDown &&
                 (event.getEventTime() - event.getDownTime() >= REMOTE_BACK_LONG_PRESS_DELAY_MS ||
                         (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0)) {
             remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
-            remoteBackLongPressTriggered = true;
+            longPressBackHeld = true;
             showRemoteExitMenu();
         }
         return true;
@@ -1900,22 +2160,32 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         remoteHandler.removeCallbacks(remoteBackLongPressRunnable);
 
         if (!connected) {
-            boolean wasDown = remoteBackDown;
+            boolean shouldFinish = remoteBackDown && !longPressBackHeld;
             remoteBackDown = false;
-            remoteBackLongPressTriggered = false;
-            if (wasDown) {
+            longPressBackHeld = false;
+            if (shouldFinish) {
                 finish();
             }
             return true;
         }
 
-        if (remoteBackDown && !remoteBackLongPressTriggered) {
-            if (grabbedInput && conn != null) {
+        if (longPressBackHeld) {
+            remoteBackDown = false;
+            longPressBackHeld = false;
+            lastRemoteBackShortPressMs = SystemClock.uptimeMillis();
+            return true;
+        }
+
+        if (remoteBackDown && grabbedInput && conn != null) {
+            long now = SystemClock.uptimeMillis();
+            if (now - lastRemoteBackShortPressMs >= REMOTE_BACK_SHORT_PRESS_DEBOUNCE_MS) {
+                lastRemoteBackShortPressMs = now;
+                // Back never toggles or exits Fullscreen (F11); send a single VK_ESCAPE
                 sendRemoteKeyTap(KeyboardTranslator.VK_ESCAPE);
             }
         }
         remoteBackDown = false;
-        remoteBackLongPressTriggered = false;
+        longPressBackHeld = false;
         return true;
     }
 
@@ -1981,15 +2251,31 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
 
         dismissRemoteExitMenu();
-        ignoreCurrentBackHoldInMenu = remoteBackDown;
+        boolean wasBackHeld = remoteBackDown || longPressBackHeld;
+        ignoreCurrentBackHoldInMenu = wasBackHeld;
         releaseAllRemoteInputs();
+        longPressBackHeld = wasBackHeld;
+
+        final CharSequence menuToggleLabel =
+                prefConfig.tvRemoteMenuAction == PreferenceConfiguration.RemoteMenuAction.XINPUT_MENU
+                        ? getString(R.string.remote_menu_switch_menu_to_sidebar)
+                        : getString(R.string.remote_menu_switch_menu_to_episodes);
 
         final CharSequence[] items = new CharSequence[] {
                 getString(R.string.remote_menu_resume),
+                getString(R.string.remote_menu_fullscreen),
+                getString(R.string.remote_menu_search),
+                getString(R.string.remote_menu_sidebar),
+                getString(R.string.remote_menu_next_tab),
+                getString(R.string.remote_menu_prev_tab),
+                getString(R.string.remote_menu_subtitles),
+                getString(R.string.remote_menu_audio_track),
+                getString(R.string.remote_menu_episodes),
+                getString(R.string.remote_menu_sources),
+                menuToggleLabel,
                 getString(R.string.remote_menu_keyboard),
                 getString(R.string.remote_menu_left_click),
                 getString(R.string.remote_menu_right_click),
-                getString(R.string.remote_menu_fullscreen),
                 getString(R.string.remote_menu_alt_f4),
                 getString(R.string.remote_menu_disconnect),
                 getString(R.string.remote_menu_quit_session)
@@ -2004,7 +2290,50 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                         switch (which) {
                             case 0: // Resume Stream
                                 break;
-                            case 1: // Show On-Screen Keyboard
+                            case 1: // Toggle Fullscreen (F11)
+                                sendRemoteKeyTap(KeyboardTranslator.VK_F11);
+                                break;
+                            case 2: // Search (Ctrl+K)
+                                sendRemoteChordTap(KeyboardPacket.MODIFIER_CTRL, REMOTE_VK_K);
+                                break;
+                            case 3: // Sidebar (Ctrl+B)
+                                sendRemoteChordTap(KeyboardPacket.MODIFIER_CTRL, REMOTE_VK_B);
+                                break;
+                            case 4: // Next Tab (Ctrl+Tab)
+                                sendRemoteChordTap(KeyboardPacket.MODIFIER_CTRL, KeyboardTranslator.VK_TAB);
+                                break;
+                            case 5: // Previous Tab (Ctrl+Shift+Tab)
+                                sendRemoteChordTap(
+                                        (byte) (KeyboardPacket.MODIFIER_CTRL | KeyboardPacket.MODIFIER_SHIFT),
+                                        KeyboardTranslator.VK_TAB);
+                                break;
+                            case 6: // Subtitles (XInput Y)
+                                sendRemoteGamepadTap(ControllerPacket.Y_FLAG);
+                                break;
+                            case 7: // Audio Track (XInput X)
+                                sendRemoteGamepadTap(ControllerPacket.X_FLAG);
+                                break;
+                            case 8: // Episodes Panel (XInput Menu)
+                                sendRemoteGamepadTap(ControllerPacket.PLAY_FLAG);
+                                break;
+                            case 9: // Sources / Streams Panel (XInput View)
+                                sendRemoteGamepadTap(ControllerPacket.BACK_FLAG);
+                                break;
+                            case 10: // Toggle Menu Button Mode
+                                if (prefConfig.tvRemoteMenuAction == PreferenceConfiguration.RemoteMenuAction.XINPUT_MENU) {
+                                    prefConfig.tvRemoteMenuAction = PreferenceConfiguration.RemoteMenuAction.SIDEBAR;
+                                    PreferenceConfiguration.setTvRemoteMenuAction(
+                                            Game.this, PreferenceConfiguration.RemoteMenuAction.SIDEBAR);
+                                    Toast.makeText(Game.this, R.string.toast_remote_menu_btn_sidebar, Toast.LENGTH_SHORT).show();
+                                }
+                                else {
+                                    prefConfig.tvRemoteMenuAction = PreferenceConfiguration.RemoteMenuAction.XINPUT_MENU;
+                                    PreferenceConfiguration.setTvRemoteMenuAction(
+                                            Game.this, PreferenceConfiguration.RemoteMenuAction.XINPUT_MENU);
+                                    Toast.makeText(Game.this, R.string.toast_remote_menu_btn_episodes, Toast.LENGTH_SHORT).show();
+                                }
+                                break;
+                            case 11: // Show On-Screen Keyboard
                                 if (streamView != null) {
                                     streamView.requestFocus();
                                 }
@@ -2017,22 +2346,19 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                                     }
                                 }, 150);
                                 break;
-                            case 2: // Send Left Mouse Click
+                            case 12: // Send Left Mouse Click
                                 sendRemoteMouseClick(MouseButtonPacket.BUTTON_LEFT);
                                 break;
-                            case 3: // Send Right Mouse Click
+                            case 13: // Send Right Mouse Click
                                 sendRemoteMouseClick(MouseButtonPacket.BUTTON_RIGHT);
                                 break;
-                            case 4: // Toggle Fullscreen (F11)
-                                sendRemoteKeyTap(KeyboardTranslator.VK_F11);
-                                break;
-                            case 5: // Close Host Window (Alt+F4)
+                            case 14: // Close Host Window (Alt+F4)
                                 sendRemoteAltF4();
                                 break;
-                            case 6: // Disconnect Stream
+                            case 15: // Disconnect Stream
                                 finish();
                                 break;
-                            case 7: // Quit Session on Host PC
+                            case 16: // Quit Session on Host PC
                                 quitHostSessionAndFinish();
                                 break;
                             default:
@@ -2047,6 +2373,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                             remoteExitMenuDialog = null;
                         }
                         ignoreCurrentBackHoldInMenu = false;
+                        lastRemoteBackShortPressMs = SystemClock.uptimeMillis();
                         if (streamView != null && !isFinishing() && !isDestroyed()) {
                             streamView.requestFocus();
                             hideSystemUi(50);
@@ -2062,30 +2389,36 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             public boolean onKey(DialogInterface dialogInterface, int keyCode, KeyEvent event) {
                 if (isRemoteBackEvent(event)) {
                     if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                        if (ignoreCurrentBackHoldInMenu && event.getRepeatCount() > 0) {
+                        if (ignoreCurrentBackHoldInMenu || longPressBackHeld) {
+                            if (event.getRepeatCount() == 0 && !longPressBackHeld) {
+                                ignoreCurrentBackHoldInMenu = false;
+                                dialogBackPressStarted[0] = true;
+                            }
                             return true;
                         }
                         if (event.getRepeatCount() == 0) {
-                            ignoreCurrentBackHoldInMenu = false;
                             dialogBackPressStarted[0] = true;
                         }
                         else if (dialogBackPressStarted[0] &&
                                 (event.getEventTime() - event.getDownTime() >= REMOTE_BACK_LONG_PRESS_DELAY_MS ||
                                         (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0)) {
                             dialogBackPressStarted[0] = false;
+                            lastRemoteBackShortPressMs = SystemClock.uptimeMillis();
                             dialogInterface.dismiss();
                         }
                         return true;
                     }
                     else if (event.getAction() == KeyEvent.ACTION_UP) {
-                        if (ignoreCurrentBackHoldInMenu) {
+                        if (ignoreCurrentBackHoldInMenu || longPressBackHeld) {
                             ignoreCurrentBackHoldInMenu = false;
                             remoteBackDown = false;
-                            remoteBackLongPressTriggered = false;
+                            longPressBackHeld = false;
+                            lastRemoteBackShortPressMs = SystemClock.uptimeMillis();
                             return true;
                         }
                         if (dialogBackPressStarted[0]) {
                             dialogBackPressStarted[0] = false;
+                            lastRemoteBackShortPressMs = SystemClock.uptimeMillis();
                             dialogInterface.dismiss();
                         }
                         return true;
@@ -2113,16 +2446,41 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             return false;
         }
 
+        if (isRemoteOkEvent(event)) {
+            return handleRemoteOkDown(event);
+        }
+
         int bindingKey = getRemoteEventBindingKey(event);
-        if (activeRemoteInputs.indexOfKey(bindingKey) >= 0) {
-            // Already active (repeat event or re-dispatch)
+        RemoteInputBinding existing = activeRemoteInputs.get(bindingKey);
+        if (existing != null) {
+            if (existing.repeatableTap) {
+                long now = SystemClock.uptimeMillis();
+                long downTime = remoteRepeatDownTimeMs.get(bindingKey, now);
+                long lastTime = remoteRepeatLastTimeMs.get(bindingKey, downTime);
+                if (now - downTime >= REMOTE_REPEAT_INITIAL_DELAY_MS &&
+                        now - lastTime >= REMOTE_REPEAT_INTERVAL_MS) {
+                    remoteRepeatLastTimeMs.put(bindingKey, now);
+                    sendRemoteBindingTap(existing);
+                }
+            }
             return true;
         }
 
         RemoteInputBinding binding = resolveRemoteBinding(event);
         if (binding != null) {
             activeRemoteInputs.put(bindingKey, binding);
-            sendRemoteBindingDown(binding);
+            if (binding.repeatableTap) {
+                long now = SystemClock.uptimeMillis();
+                remoteRepeatDownTimeMs.put(bindingKey, now);
+                remoteRepeatLastTimeMs.put(bindingKey, now);
+                sendRemoteBindingTap(binding);
+            }
+            else if (binding.singleTap) {
+                sendRemoteBindingTap(binding);
+            }
+            else {
+                sendRemoteBindingDown(binding);
+            }
             return true;
         }
 
@@ -2164,12 +2522,20 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             return handleRemoteBackUp(event);
         }
 
+        if (isRemoteOkEvent(event)) {
+            return handleRemoteOkUp(event);
+        }
+
         int bindingKey = getRemoteEventBindingKey(event);
         RemoteInputBinding activeBinding = activeRemoteInputs.get(bindingKey);
         if (activeBinding != null) {
             activeRemoteInputs.remove(bindingKey);
-            byte modifier = activeBinding.trackDynamicModifiers ? getModifierState(event) : activeBinding.modifier;
-            sendRemoteBindingUp(activeBinding, modifier);
+            remoteRepeatDownTimeMs.delete(bindingKey);
+            remoteRepeatLastTimeMs.delete(bindingKey);
+            if (!activeBinding.repeatableTap && !activeBinding.singleTap) {
+                byte modifier = activeBinding.trackDynamicModifiers ? getModifierState(event) : activeBinding.modifier;
+                sendRemoteBindingUp(activeBinding, modifier);
+            }
             return true;
         }
 
@@ -3188,6 +3554,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 // Stop processing controller input
                 controllerHandler.stop();
+                remoteVirtualGamepadAnnounced = false;
+                lastSentRemoteGamepadFlags = 0;
 
                 // Ungrab input
                 setInputGrabState(false);
